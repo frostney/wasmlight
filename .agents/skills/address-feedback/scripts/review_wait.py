@@ -10,13 +10,21 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.dont_write_bytecode = True  # Keep installed skill trees free of __pycache__.
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "delivery-wait" / "scripts"))
+# Isolated mode (python3 -I) leaves the script's directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from kgr_github import (  # noqa: E402
+    CORE_RESERVE,
+    ExpectedHead,
     Gh,
     Metrics,
     StateLock,
     WaitError,
+    classify_head,
+    commit_sha,
     default_state_path,
     emit,
     parse_time,
@@ -41,6 +49,11 @@ def load_policy(path: Path) -> dict[str, Any]:
         policy = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as error:
         raise WaitError(f"cannot read review policy {path}: {error}") from error
+    return validate_policy(policy, path)
+
+
+def validate_policy(policy: Any, path: Path | str) -> dict[str, Any]:
+    """A parsed review policy, checked and normalized; `path` names it in errors."""
     if not isinstance(policy, dict):
         raise WaitError(f"review policy {path} must be an object")
     automations = policy.get("automations")
@@ -91,10 +104,18 @@ def review_snapshot(
     policy: dict[str, Any],
     include_bodies: bool = False,
     page_size: int = 100,
+    expected: ExpectedHead | None = None,
 ) -> dict[str, Any]:
+    """The pull request's review evidence.
+
+    With EXPECTED, the head is recorded as soon as GitHub reports it, and the
+    reviews, threads and checks of any other head are neither read nor judged.
+    """
     policy_available = not policy.get("unavailableReason")
     owner, name = repo_parts(repo)
-    census = review_census(gh, {"owner": owner, "name": name, "number": number}, page_size)
+    census = review_census(gh, {"owner": owner, "name": name, "number": number}, page_size, expected)
+    if expected is not None and census["headRefOid"] != expected.expected:
+        return {"head": census["headRefOid"], "policyAvailable": policy_available}
 
     threads = []
     unanswered = 0
@@ -121,24 +142,40 @@ def review_snapshot(
                 for comment in comments
             )
         )
+        maintainer_times = [
+            str(comment.get("createdAt") or "")
+            for comment in comments
+            if comment.get("authorAssociation") in {"OWNER", "MEMBER", "COLLABORATOR"}
+            and normalize_login((comment.get("author") or {}).get("login")) not in all_actors
+        ]
+        # An automation's reply to a maintainer reply in a thread that is now
+        # resolved answers that reply; it is not a new finding that needs one.
+        # It stays a finding surface so pushback is still read and judged.
+        follow_ups = [
+            comment for comment in automation_comments
+            if is_resolved
+            and comment.get("replyTo") is not None
+            and any(at < str(comment.get("createdAt") or "") for at in maintainer_times)
+        ]
         unanswered_comments = [
             finding for finding in automation_comments
-            if not any(
-                comment.get("authorAssociation") in {"OWNER", "MEMBER", "COLLABORATOR"}
-                and normalize_login((comment.get("author") or {}).get("login")) not in all_actors
-                and str(comment.get("createdAt") or "") > str(finding.get("createdAt") or "")
-                for comment in comments
-            )
+            if finding not in follow_ups
+            and not any(at > str(finding.get("createdAt") or "") for at in maintainer_times)
         ]
         has_maintainer_reply = bool(automation_comments) and not unanswered_comments
         if unanswered_comments:
             unanswered += 1
+        trailing_follow_ups = [
+            comment for comment in follow_ups
+            if not any(at > str(comment.get("createdAt") or "") for at in maintainer_times)
+        ]
         threads.append({
             "id": thread.get("id"),
             "resolved": is_resolved,
             "automation": bool(automation_comments) if policy_available else None,
             "automationIds": automation_ids,
             "maintainerReply": has_maintainer_reply if policy_available else None,
+            "automationFollowUps": [comment.get("databaseId") for comment in trailing_follow_ups],
             "comments": [
                 ({
                     "id": comment.get("databaseId"),
@@ -179,8 +216,13 @@ def review_snapshot(
                 conclusion = str(check.get("state") or "").lower()
                 status = "PENDING" if conclusion in {"pending", "expected"} else "COMPLETED"
             if check_name in contexts_wanted and (not apps_wanted or app in apps_wanted):
+                description = (
+                    " ".join(str(check.get(key) or "") for key in ("title", "summary")).strip()
+                    if check.get("__typename") == "CheckRun"
+                    else str(check.get("description") or "")
+                )
                 matching_checks.append({"id": check.get("id"), "source": check.get("__typename"), "name": check_name, "app": app,
-                    "status": status, "conclusion": conclusion,
+                    "status": status, "conclusion": conclusion, "description": description,
                     "startedAt": check.get("startedAt") if check.get("__typename") == "CheckRun" else check.get("createdAt"),
                     "completedAt": check.get("completedAt") if check.get("__typename") == "CheckRun" else check.get("createdAt")})
         matching_reviews = [
@@ -233,7 +275,8 @@ def review_snapshot(
     finding_surfaces = []
     for thread in threads:
         if policy_available and thread["resolved"] and (
-            not thread["automation"] or thread["maintainerReply"]
+            not thread["automation"]
+            or (thread["maintainerReply"] and not thread["automationFollowUps"])
         ):
             continue
         finding_surfaces.append({
@@ -243,6 +286,7 @@ def review_snapshot(
             "automationIds": thread["automationIds"],
             "resolved": thread["resolved"],
             "maintainerReply": thread["maintainerReply"],
+            "automationFollowUps": thread["automationFollowUps"],
             "comments": thread["comments"],
         })
     for comment in top_level:
@@ -295,8 +339,9 @@ def review_snapshot(
 
 
 def classify(expected_head: str, observation: dict[str, Any]) -> tuple[str, str]:
-    if observation.get("head") != expected_head:
-        return "invalidated", f"expected head {expected_head}, observed {observation.get('head')}"
+    head = classify_head(expected_head, observation)
+    if head is not None:
+        return head
     if observation.get("policyAvailable") is False:
         return "waiting", "current feedback was inspected but review policy is unavailable; completion is unverified"
     automations_terminal = all(
@@ -316,8 +361,13 @@ def classify(expected_head: str, observation: dict[str, Any]) -> tuple[str, str]
     return "waiting", "review gates are pending"
 
 
-def review_transition_key(observation: dict[str, Any]) -> dict[str, Any]:
+def review_transition_key(expected_head: str, observation: dict[str, Any]) -> dict[str, Any] | None:
     """Ignore polling progress while retaining evidence that needs judgment."""
+    if observation.get("head") != expected_head:
+        # Another head is judged by classify_head alone, and one GitHub has
+        # not moved yet must not make the expected head look like a change
+        # once it arrives.
+        return None
     automations = []
     for automation in observation.get("automations", []):
         completed_checks = [
@@ -385,6 +435,9 @@ def main() -> int:
     metrics = Metrics(time.monotonic())
     identity = {"repo": args.repo, "pr": getattr(args, "pr", None), "head": getattr(args, "head", None)}
     try:
+        # The pull request's head is compared with --head as GitHub names it,
+        # in full and lowercase, so a short SHA is refused before any read.
+        args.head = identity["head"] = commit_sha(args.head)
         gh = Gh(metrics)
         if args.command in {"inspect", "wait"}:
             try:
@@ -394,29 +447,49 @@ def main() -> int:
                     raise
                 policy = {"automations": [], "unavailableReason": str(error)}
             identity["policyDigest"] = stable_digest(policy)
-            observe = lambda: review_snapshot(
-                gh, args.repo, args.pr, policy, include_bodies=args.command == "inspect", page_size=args.page_size
-            )
+            expected_head = ExpectedHead(gh, args.repo, args.head)
+            # A wait reads only the head of another one; an inspection, below,
+            # reads the whole census of any head, as its callers expect.
+            observe = lambda: expected_head.annotate(review_snapshot(
+                gh, args.repo, args.pr, policy, page_size=args.page_size, expected=expected_head,
+            ))
             if args.command == "inspect":
-                observation = observe()
+                census = review_snapshot(
+                    gh, args.repo, args.pr, policy, include_bodies=True, page_size=args.page_size,
+                )
+                try:
+                    observation = expected_head.annotate(census)
+                except WaitError as error:
+                    # The census stays for its callers; without the comparison
+                    # another head counts as different, as before head lag.
+                    observation = census | {"headLag": {"relation": "unverified", "error": str(error)}}
                 metrics.observations += 1
                 state, reason = classify(args.head, observation)
                 output = result_envelope("review", state, identity, observation, metrics, reason)
             else:
                 args.interval = positive_interval(args.interval)
+                # Rejected arguments leave the checkpoint as it was.
+                deadline = parse_time(args.deadline)
+                gh.reserve = CORE_RESERVE
                 state_path = args.state or default_state_path("review", identity)
                 with StateLock(state_path):
+                    expected_head.resume(state_path, "review", identity)
                     output = wait_for_transition(
                         kind="review",
                         identity=identity,
                         observe=observe,
                         classify=lambda value: classify(args.head, value),
                         state_path=state_path,
-                        deadline=parse_time(args.deadline),
+                        deadline=deadline,
                         interval=args.interval,
                         metrics=metrics,
-                        transition_key=review_transition_key,
+                        transition_key=lambda value: review_transition_key(args.head, value),
                         change_precedes_terminal=True,
+                        pace=gh.pace,
+                        not_before=gh.not_before,
+                        limits=gh,
+                        wake_by=ExpectedHead.due,
+                        keep={"expectedHead": expected_head},
                     )
         elif args.command == "reply":
             repo_parts(args.repo)
