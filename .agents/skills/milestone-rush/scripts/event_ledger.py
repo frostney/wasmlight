@@ -13,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, TextIO
 
+sys.dont_write_bytecode = True  # Keep installed skill trees free of __pycache__.
+
 
 USAGE_COUNTERS = (
     "inferences",
@@ -43,6 +45,9 @@ IDENTITY_FIELDS_V2 = (
     "waitId",
     "model",
 )
+NUMBERED_IDENTITY_FIELDS = ("issue", "pullRequest")
+# Schema v1 never constrained identity types; summaries still aggregate these.
+AGGREGATED_IDENTITY_FIELDS_V1 = ("sessionId", "segmentId")
 ENVELOPE_FIELDS = (
     "schemaVersion",
     "runId",
@@ -197,6 +202,29 @@ def validate_event(event: Any) -> dict[str, Any]:
         raise LedgerError(
             f"event {event_id} identity is missing fields: {', '.join(sorted(missing_identity))}"
         )
+    typed_identity = (
+        IDENTITY_FIELDS_V2 if version == 2 else AGGREGATED_IDENTITY_FIELDS_V1
+    )
+    for field in typed_identity:
+        item = identity.get(field)
+        numbered = field in NUMBERED_IDENTITY_FIELDS
+        if (
+            item is None
+            or (isinstance(item, str) and item)
+            or (
+                numbered
+                and isinstance(item, int)
+                and not isinstance(item, bool)
+                and item > 0
+            )
+        ):
+            continue
+        expected = (
+            "a non-empty string, a positive integer or null"
+            if numbered
+            else "a non-empty string or null"
+        )
+        raise LedgerError(f"event {event_id} identity.{field} must be {expected}")
     actor = require_object(value["actor"], f"event {event_id} actor")
     if "kind" not in actor or "capabilityClass" not in actor:
         raise LedgerError(f"event {event_id} actor requires kind and capabilityClass")
@@ -363,6 +391,11 @@ def metric_value(event: dict[str, Any], path: str) -> int | float | None:
     return event[group][field]
 
 
+def states_blocker(event: dict[str, Any]) -> bool:
+    blocker = event["blocker"]
+    return isinstance(blocker, str) and bool(blocker.strip())
+
+
 def validate_run(
     events: list[dict[str, Any]], run_id: str, *, closure: bool = True
 ) -> dict[str, Any]:
@@ -467,6 +500,33 @@ def validate_run(
                     )
                 previous = current
 
+    superseded: dict[str, bool] = {}
+    for event in by_id.values():
+        if event["type"] != "work_superseded":
+            continue
+        span_id = event["spanId"]
+        if not isinstance(span_id, str) or not span_id:
+            raise LedgerError(f"event {event['eventId']} work_superseded requires spanId")
+        superseded[span_id] = superseded.get(span_id, False) or states_blocker(event)
+    if closure:
+        unknown = sorted(set(superseded) - set(started))
+        if unknown:
+            raise LedgerError(
+                "superseded work names spans that never started: " + ", ".join(unknown)
+            )
+        unaccounted = sorted(
+            span_id
+            for span_id, blocked in superseded.items()
+            if not blocked
+            and finished[span_id]["result"] != "cancelled"
+            and not states_blocker(finished[span_id])
+        )
+        if unaccounted:
+            raise LedgerError(
+                "superseded work without a terminal cancellation or blocker: "
+                + ", ".join(unaccounted)
+            )
+
     return {
         "schemaVersion": 2,
         "runId": run_id,
@@ -496,7 +556,11 @@ def summarize_run(events: list[dict[str, Any]], run_id: str) -> dict[str, Any]:
         if event["runId"] == run_id:
             unique[event["eventId"]] = event
     selected = sorted(
-        unique.values(), key=lambda event: (event["timestamp"], event["eventId"])
+        unique.values(),
+        key=lambda event: (
+            parse_timestamp(event["timestamp"], f"event {event['eventId']} timestamp"),
+            event["eventId"],
+        ),
     )
 
     totals = zero_counters()
@@ -545,6 +609,15 @@ def summarize_run(events: list[dict[str, Any]], run_id: str) -> dict[str, Any]:
         measurement = event["measurement"]
         if measurement is None:
             continue
+        gauge = event["resources"]["effectiveWorkers"]
+        if gauge is not None:
+            summary = gauges.setdefault(
+                "resources.effectiveWorkers",
+                {"min": gauge, "max": gauge, "latest": gauge},
+            )
+            summary["min"] = min(summary["min"], gauge)
+            summary["max"] = max(summary["max"], gauge)
+            summary["latest"] = gauge
         key = (measurement["source"], measurement["streamId"])
         streams.setdefault(key, []).append(event)
         provenance.setdefault(measurement["source"], set()).add(
@@ -593,16 +666,6 @@ def summarize_run(events: list[dict[str, Any]], run_id: str) -> dict[str, Any]:
                 target = waits.setdefault(wait_id, {})
                 for path, contribution in contributions.items():
                     add_counter(target, path, contribution)
-
-            gauge = event["resources"]["effectiveWorkers"]
-            if gauge is not None:
-                summary = gauges.setdefault(
-                    "resources.effectiveWorkers",
-                    {"min": gauge, "max": gauge, "latest": gauge},
-                )
-                summary["min"] = min(summary["min"], gauge)
-                summary["max"] = max(summary["max"], gauge)
-                summary["latest"] = gauge
 
     return {
         **validation,

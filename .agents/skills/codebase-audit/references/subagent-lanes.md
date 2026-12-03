@@ -1,6 +1,6 @@
 ## Sub-agent lanes
 
-When the user supplies `subagents`, the coordinating agent still owns the audit
+When the audit delegates lanes, the coordinating agent still owns the audit
 scope, coverage map, capability map, active and skipped perspectives, validation,
 final findings, remediation batches, and report.
 
@@ -20,7 +20,7 @@ final findings, remediation batches, and report.
    observed results, candidate findings with evidence, impact, and smallest
    remedy, verified claims, limitations, and `complete` or `incomplete` status.
 4. Validate every candidate against the current checkout, apply the
-   de-duplication model below, reconcile conflicts across lanes, then assign
+   de-duplication checks in `SKILL.md`, reconcile conflicts across lanes, then assign
    final IDs, severities, categories, remediation batches, and conclusions. Do
    not repeat a completed lane wholesale.
 5. If sub-agents are unsupported, unavailable after any applicable bounded
@@ -35,3 +35,7 @@ Record the resources the worker actually loaded and any missing capability in
 its result. An isolated worker must not assume parent conversation or loaded
 skills are inherited. Keep model-specific settings at the host boundary and
 apply them only to the actual worker when supported by evidence.
+
+Include the shared
+[long-command and lane rules](../../delivery-wait/SKILL.md#long-commands-and-delegated-lanes)
+in each worker's instructions, including the owner that resumes pending probes.

@@ -1,0 +1,40 @@
+name: Update project Agent Skills
+
+# Thin caller of known-good-route's reusable workflow, which owns the refresh,
+# validation and publishing. Every Monday it refreshes the skills that
+# skills-lock.json lists, regenerates the AGENTS.md skills block, and opens one draft pull request when something changed, or
+# adds a commit to the open one and returns it to draft; it never merges. An
+# upstream deletion or rename stops the run and opens one issue in this
+# repository for a person to migrate (see the maintain-project-skills skill).
+#
+# A pull request opened with the workflow's own token gets its pull_request runs held
+# (`action_required`), so a required check does not report until someone approves them:
+# `gh api -X POST repos/<owner>/<repo>/actions/runs/<run id>/approve`. A refresh it cannot finish
+# opens one issue in this repository, which the next run that finishes closes.
+#
+# The reusable workflow is pinned by full commit SHA. To upgrade, read the
+# known-good-route diff between the old and new pin and change only the SHA
+# and the inputs that diff justifies.
+
+on:
+  schedule:
+    # Off the hour: GitHub delays or drops scheduled runs queued at :00.
+    - cron: "29 8 * * 1"
+  workflow_dispatch:
+
+# The maximum the called workflow may use: it narrows each job to what it
+# needs (refresh reads contents; publish writes the branch and the pull
+# request; report writes the issue).
+permissions:
+  actions: read
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  update:
+    uses: frostney/known-good-route/.github/workflows/update-project-skills.yml@8ee85dc5e42a2ce52c99c21a0aefd8748f98b0c1
+    with:
+      skills-root: "."
+      skills-cli-version: "1.5.23"
+      pr-branch: "automation/update-agent-skills"

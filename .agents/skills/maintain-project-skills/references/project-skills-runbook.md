@@ -15,10 +15,25 @@ consumer owns only its thin caller and generated project inventory.
 - Keep only `schedule`, `workflow_dispatch`, maximum caller permissions, and one
   reusable-workflow job in the consumer. Do not copy the refresh/publish jobs or
   introduce another updater action.
-- Grant `actions: read`, `contents: write`, and `pull-requests: write` in the
-  caller. GitHub prevents a called workflow from gaining permissions absent from
-  its caller. The reusable workflow narrows the refresh job to `contents: read`;
-  its publish job receives the artifact read and repository write capabilities.
+- Grant `actions: read`, `contents: write`, `issues: write`, and
+  `pull-requests: write` in the caller. GitHub prevents a called workflow from
+  gaining permissions absent from its caller, and a caller that grants fewer
+  makes the run fail at startup. The reusable workflow narrows each job to what
+  it needs: the refresh job gets `contents: read`; the publish job gets the
+  artifact read and repository write capabilities (`actions: read`,
+  `contents: write`, `pull-requests: write`); the report job gets
+  `issues: write` for the blocked-refresh issue.
+- Know what gates the pull request. A pull request opened with the workflow's
+  token gets its `pull_request` runs created but held with `action_required`
+  (GitHub's documented behavior), and a required check does not report until
+  someone approves them: **Approve workflows to run** in the merge box, or
+  `gh api -X POST repos/<owner>/<repo>/actions/runs/<run id>/approve` (list the
+  held runs with `gh run list --branch <pr-branch> --json databaseId,event,conclusion`).
+  Where no run is created, close and reopen the pull request, whose `reopened`
+  event by a person starts them. Starting CI with `workflow_dispatch` does not
+  replace that: GitHub shows the dispatched run's checks on the head commit, but
+  does not evaluate them for the pull request, so they do not satisfy a required
+  status check.
 - Pin the reusable workflow by its full 40-character SHA. When upgrading, read
   the KGR diff between the old and proposed pins, verify the new revision is on
   the default branch, and change only the pin and inputs justified by that diff.
@@ -40,6 +55,7 @@ on:
 permissions:
   actions: read
   contents: write
+  issues: write
   pull-requests: write
 
 jobs:
@@ -65,11 +81,25 @@ only the relevant `with` block:
       pr-title: "chore(paddy): refresh project Agent Skills"
 ```
 
+To fail a consumer's CI when its `AGENTS.md` skills block no longer matches
+the installed skills, add a job that calls the read-only check at the same
+pinned revision:
+
+```yaml
+jobs:
+  agents-block:
+    permissions:
+      contents: read
+    uses: frostney/known-good-route/.github/workflows/verify-agents-block.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      skills-root: "."
+```
+
 ## Inputs
 
 | Input | Default | Contract |
 | --- | --- | --- |
-| `skills-root` | `.` | Relative project root containing `.agents/skills` and `skills-lock.json`. |
+| `skills-root` | `.` | Relative project root containing `.agents/skills`, `skills-lock.json`, and the `AGENTS.md` that holds the skills block. |
 | `skills-cli-version` | `1.5.23` | Exact CLI version; validate lockfile behavior before upgrading. |
 | `repair-find-skills` | `false` | Full-depth repair only when the sole deletion warning names an existing `find-skills`. |
 | `normalize-lock-hashes` | `false` | Recompute `computedHash` from canonical folders before and after refresh, using the CLI's algorithm. |
@@ -108,25 +138,67 @@ already select it.
 ## Diagnose a failed run
 
 - Inventory or hash failure: compare `skills-lock.json` with canonical
-  `.agents/skills/<name>` folders. Reproduce with the pinned CLI at the exact
-  project root. Do not patch `SKILL.md` or hashes manually.
+  `.agents/skills/<name>` folders. A locked skill without its folder fails; a
+  folder without a lock entry is project-authored and passes. Reproduce with
+  the pinned CLI at the exact project root. Do not patch `SKILL.md` or hashes
+  manually.
 - Deleted or renamed upstream entry: follow the source-evidence migration above.
 - Changes outside generated scope: inspect the CLI's output and caller root.
   The workflow intentionally rejects package locks, helper copies, and other
   collateral files.
 - Publish permission failure: inspect the thin caller for `actions: read`,
-  `contents: write`, and `pull-requests: write`; then check repository Actions
-  policy and whether Actions may create pull requests. Do not broaden the
-  read-only refresh job.
+  `contents: write`, `issues: write`, and `pull-requests: write`; then check
+  repository Actions policy and whether Actions may create pull requests. Do not
+  broaden the read-only refresh job.
+- Blocked-refresh issue: a run that fails opens one issue in the consumer,
+  titled `Project Agent Skills refresh is blocked (<pr-branch>)`, with the
+  failing job's message and the fix; a later run that finishes closes it. A
+  deleted or renamed upstream skill is the usual cause: follow the migration
+  above. The issue needs repository issues to be enabled.
+- A required check does not report on the pull request: list the branch's
+  runs; a `pull_request` run with `action_required` is held for approval.
+  Approve it as above. A green dispatched run does not clear the requirement,
+  and the merge refuses with "Required status check is expected".
 - Existing branch ownership failure: preserve the foreign changes and select a
   dedicated automation branch. Never force-push or delete work to satisfy the
   updater.
 - No-change run: confirm the refresh job passed. The absent publish job is the
   expected terminal state.
+- `AGENTS.md` block failure: a corrupt or repeated marker, or an installed
+  skill with an invalid `agents-role` or `agents-text`, stops the run. Fix the
+  marker or the declaration; never hand-edit text between the markers.
+
+## Declare a skill's role in AGENTS.md
+
+Any installed skill, including a project-authored one, joins the generated
+`AGENTS.md` skills block by declaring string entries under its frontmatter
+`metadata`:
+
+```yaml
+metadata:
+  agents-role: ambient
+  agents-text: Keep every note short and sourced.
+```
+
+Use `ambient` for a standard that always applies and `entry-point` for a
+workflow someone starts as `/<name>`. Keep `agents-text` to one short line.
+After changing a declaration, let the next scheduled update PR carry the
+block, or regenerate it from a KGR checkout at the caller's pinned revision:
+
+```sh
+node .github/actions/update-project-skills/update-project-skills.mjs write-agents-block \
+  --repository-root /absolute/path/to/consumer --skills-root .
+```
+
+Edit `AGENTS.md` outside the `known-good-route:agents` markers only.
 
 ## Preserve generated-file ownership
 
-The project skills CLI owns `.agents/skills` and `skills-lock.json`. Keep
-inventory edits project-scoped, review the exact generated diff, and reject
-collateral changes. The reusable workflow creates or updates a draft PR only;
-normal repository review and merge policy remain outside this playbook.
+The project skills CLI owns `skills-lock.json` and every `.agents/skills`
+directory the lock lists. A directory the lock does not list is
+project-authored: the project edits it by hand, and the workflow keeps it but
+fails if a refresh or an artifact changes it. Keep inventory edits
+project-scoped, review the exact generated diff, and reject collateral changes.
+The reusable workflow creates or updates a draft PR only, and an update that
+adds a commit returns a ready PR to draft; normal repository review and merge
+policy remain outside this playbook.

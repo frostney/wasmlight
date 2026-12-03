@@ -124,7 +124,8 @@ class EventLedgerTest(unittest.TestCase):
             [sys.executable, str(COMMAND), *args, "--json"],
             text=True,
             capture_output=True,
-            timeout=10,
+            # Only catches a hang: a loaded machine can take seconds to start the helper.
+            timeout=120,
         )
         self.assertTrue(result.stdout, result.stderr)
         return result, json.loads(result.stdout)
@@ -247,6 +248,47 @@ class EventLedgerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("non-negative number", output["reason"])
 
+    def test_identity_values_must_be_strings_or_issue_numbers(self) -> None:
+        for field, value in (
+            ("sessionId", ["session-1"]),
+            ("sessionId", 7),
+            ("branch", ""),
+            ("issue", True),
+            ("pullRequest", 0),
+        ):
+            with self.subTest(field=field, value=value):
+                result, output = self.ingest(
+                    event("event-1", usage={"inferences": 1}, identity={field: value})
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(output["state"], "invalid")
+                self.assertIn(f"identity.{field}", output["reason"])
+
+        for identity in (
+            {"issue": 48, "pullRequest": 52},
+            {"issue": "48", "pullRequest": "52"},
+            {field: None for field in ("laneId", "issue", "branch", "sessionId", "model")},
+        ):
+            with self.subTest(identity=identity):
+                self.ledger.unlink(missing_ok=True)
+                result, _ = self.ingest(
+                    event(
+                        "event-1", event_type="lane_sample",
+                        usage={"inferences": 1}, identity=identity,
+                    )
+                )
+                self.assertEqual(result.returncode, 0)
+
+    def test_summarize_reports_a_stored_invalid_identity_as_invalid(self) -> None:
+        stored = event(
+            "event-1", usage={"inferences": 1}, identity={"sessionId": ["session-1"]}
+        )
+        self.ledger.write_text(json.dumps(stored) + "\n")
+        result, output = self.summarize()
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(output["state"], "invalid")
+        self.assertIn("identity.sessionId", output["reason"])
+
     def test_spans_require_one_matching_start_and_finish(self) -> None:
         start = event(
             "event-1", event_type="span_started", sequence=None,
@@ -280,6 +322,127 @@ class EventLedgerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(output["spanCount"], 1)
 
+    def superseded_span(
+        self,
+        *,
+        finish_result: str | None = None,
+        finish_blocker: Any = None,
+        superseded_blocker: Any = None,
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
+        events = [
+            event(
+                "event-1", event_type="span_started", sequence=None,
+                span_id="span-1", span_kind="ci",
+            ),
+            event(
+                "event-2", event_type="work_superseded", sequence=None,
+                span_id="span-1", span_kind="ci",
+            ),
+        ]
+        events[1]["blocker"] = superseded_blocker
+        if finish_result is not None:
+            finish = event(
+                "event-3", event_type="span_finished", sequence=None,
+                span_id="span-1", span_kind="ci",
+            )
+            finish["result"] = finish_result
+            finish["blocker"] = finish_blocker
+            events.append(finish)
+        result, output = self.ingest(*events)
+        self.assertEqual(result.returncode, 0, output)
+        return self.command(
+            "validate", "--ledger", str(self.ledger), "--run-id", "run-1"
+        )
+
+    def test_superseded_work_needs_a_cancellation_or_blocker_at_closure(self) -> None:
+        result, output = self.superseded_span(finish_result="succeeded")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(
+            "superseded work without a terminal cancellation or blocker: span-1",
+            output["reason"],
+        )
+
+    def test_superseded_work_that_was_cancelled_is_valid_closure_evidence(self) -> None:
+        result, output = self.superseded_span(finish_result="cancelled")
+        self.assertEqual(result.returncode, 0, output)
+        self.assertTrue(output["valid"])
+
+    def test_superseded_work_with_a_blocker_is_valid_closure_evidence(self) -> None:
+        result, output = self.superseded_span(
+            finish_result="succeeded",
+            superseded_blocker="the CI service cannot cancel a queued run",
+        )
+        self.assertEqual(result.returncode, 0, output)
+        self.assertTrue(output["valid"])
+
+    def test_a_blocker_on_the_finish_accounts_for_superseded_work(self) -> None:
+        result, output = self.superseded_span(
+            finish_result="blocked", finish_blocker="cancellation was refused"
+        )
+        self.assertEqual(result.returncode, 0, output)
+        self.assertTrue(output["valid"])
+
+    def test_a_blocker_that_states_nothing_does_not_account_for_superseded_work(self) -> None:
+        for index, blocker in enumerate(("", "  ", True, 1, {"reason": "none"})):
+            with self.subTest(blocker=blocker):
+                self.ledger = self.directory / f"events-{index}.jsonl"
+                result, output = self.superseded_span(
+                    finish_result="failed", superseded_blocker=blocker
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("superseded work without", output["reason"])
+
+    def test_a_later_superseded_event_can_supply_the_blocker(self) -> None:
+        result, output = self.superseded_span(finish_result="succeeded")
+        self.assertEqual(result.returncode, 2)
+        for event_id, blocker in (("event-4", "the run had already finished"), ("event-5", None)):
+            repair = event(
+                event_id, event_type="work_superseded", sequence=None,
+                span_id="span-1", span_kind="ci",
+            )
+            repair["blocker"] = blocker
+            result, output = self.ingest(repair)
+            self.assertEqual(result.returncode, 0, output)
+        result, output = self.command(
+            "validate", "--ledger", str(self.ledger), "--run-id", "run-1"
+        )
+        self.assertEqual(result.returncode, 0, output)
+
+    def test_superseded_work_must_name_a_span_of_the_run(self) -> None:
+        superseded = event(
+            "event-1", event_type="work_superseded", sequence=None,
+            span_id="span-typo", span_kind="ci",
+        )
+        superseded["blocker"] = "the CI service cannot cancel a queued run"
+        result, output = self.ingest(superseded)
+        self.assertEqual(result.returncode, 0, output)
+        result, output = self.command(
+            "validate", "--ledger", str(self.ledger), "--run-id", "run-1"
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(
+            "superseded work names spans that never started: span-typo",
+            output["reason"],
+        )
+
+    def test_ingest_accepts_superseded_work_that_is_still_in_flight(self) -> None:
+        # Ingest validates without closure; the helper asserts it accepted the
+        # unfinished superseded span. A blocker does not close the span.
+        result, output = self.superseded_span(
+            superseded_blocker="the CI service cannot cancel a queued run"
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unclosed spans: span-1", output["reason"])
+        self.assertEqual(len(self.ledger.read_text().splitlines()), 2)
+
+    def test_superseded_work_must_name_its_span(self) -> None:
+        result, output = self.ingest(
+            event("event-1", event_type="work_superseded", sequence=None)
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("work_superseded requires spanId", output["reason"])
+        self.assertFalse(self.ledger.exists() and self.ledger.read_text())
+
     def test_sessions_segments_and_manual_resumes_are_deterministic(self) -> None:
         started = event(
             "event-1", event_type="session_started", sequence=None,
@@ -296,6 +459,16 @@ class EventLedgerTest(unittest.TestCase):
         self.assertEqual(first["sessions"], ["session-a", "session-b"])
         self.assertEqual(first["segments"], ["segment-a", "segment-b"])
         self.assertEqual(first["manualResumes"], 1)
+
+    def test_schema_v1_identity_types_stay_readable(self) -> None:
+        legacy = event(
+            "event-1", schema_version=1, sequence=None,
+            identity={"issue": 0, "pullRequest": [52]},
+        )
+        self.ledger.write_text(json.dumps(legacy) + "\n")
+        result, output = self.summarize()
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(output["legacyEventCount"], 1)
 
     def test_schema_v1_lifecycle_is_readable_but_counters_are_not_aggregated(self) -> None:
         legacy = event(
@@ -337,6 +510,37 @@ class EventLedgerTest(unittest.TestCase):
         )
         self.assertEqual(output["provenance"][0]["source"], "claude-hooks")
 
+    def test_gauge_latest_follows_time_across_streams(self) -> None:
+        self.ingest(
+            event("event-5", stream_id="a", resources={"effectiveWorkers": 8}),
+            event("event-1", stream_id="b", resources={"effectiveWorkers": 2}),
+        )
+        _, output = self.summarize()
+        self.assertEqual(
+            output["gauges"]["resources.effectiveWorkers"],
+            {"latest": 8, "max": 8, "min": 2},
+        )
+
+    def test_gauge_latest_breaks_timestamp_ties_by_event_id(self) -> None:
+        for later_stream, earlier_stream in (("a", "b"), ("b", "a")):
+            with self.subTest(later_stream=later_stream):
+                self.ledger.unlink(missing_ok=True)
+                self.ingest(
+                    event("event-65", stream_id=later_stream, resources={"effectiveWorkers": 8}),
+                    event("event-5", stream_id=earlier_stream, resources={"effectiveWorkers": 2}),
+                )
+                _, output = self.summarize()
+                self.assertEqual(output["gauges"]["resources.effectiveWorkers"]["latest"], 8)
+
+    def test_gauge_latest_compares_timestamps_across_offsets(self) -> None:
+        later = event("event-1", stream_id="a", resources={"effectiveWorkers": 8})
+        later["timestamp"] = "2026-08-21T09:00:05-05:00"
+        earlier = event("event-2", stream_id="b", resources={"effectiveWorkers": 2})
+        earlier["timestamp"] = "2026-08-21T12:00:04Z"
+        self.ingest(later, earlier)
+        _, output = self.summarize()
+        self.assertEqual(output["gauges"]["resources.effectiveWorkers"]["latest"], 8)
+
     def test_concurrent_ingest_serializes_complete_json_lines(self) -> None:
         first = self.write_input(
             "first.jsonl",
@@ -354,7 +558,7 @@ class EventLedgerTest(unittest.TestCase):
             subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             for command in commands
         ]
-        results = [process.communicate(timeout=10) + (process.returncode,) for process in processes]
+        results = [process.communicate(timeout=120) + (process.returncode,) for process in processes]
         self.assertEqual([result[2] for result in results], [0, 0], results)
         parsed = [json.loads(line) for line in self.ledger.read_text().splitlines()]
         self.assertEqual({item["eventId"] for item in parsed}, {"event-1", "event-2"})
