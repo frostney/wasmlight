@@ -94,11 +94,12 @@ the merge commit on `main`.
     - Interpreter path: `./build/wasmlight run --no-aot <module.wasm>`
       and `./build/wasmlight run <module.wasm>`.
     - AOT path (on 64-bit UNIX hosts with an AOT backend):
-      `./build/wasmlight aot <module.wasm> -o <out.waot>` followed by
-      `./build/wasmlight run --aot <out.waot> <module.wasm>`, confirming
-      stderr reports `aot: loaded` with the expected compiled-function
-      count (not `aot: fell back to interpreter`) alongside the expected
-      guest output and exit code (and
+      `./build/wasmlight aot <module.wasm> -o <out.waot>` (confirming
+      stdout reports the expected compiled/total function count),
+      followed by `./build/wasmlight run --aot <out.waot> <module.wasm>`
+      (confirming stderr reports `aot: loaded`, not
+      `aot: fell back to interpreter`, alongside the expected guest
+      output and exit code; also run
       `./build/wasmlight compile <module.wasm> -o <out-bin>` when native
       compilation or `wasmlight-shell` changed).
   - Verify per-tier conformance across every applicable tier with
@@ -125,12 +126,13 @@ the merge commit on `main`.
   does not run `wasmlight run --aot` or `lwpt run wasi-testsuite`, when
   concurrent commits landed before merge check out the exact merge
   commit on `main`, rebuild (`lwpt install --frozen && lwpt build`), and
-  re-run `./build/wasmlight run --no-aot`, `./build/wasmlight aot` plus
+  re-run `./build/wasmlight run --no-aot`, `./build/wasmlight aot`
+  (confirming the expected compiled/total function count on stdout) plus
   `./build/wasmlight run --aot` (on a 64-bit UNIX host, confirming
-  stderr reports `aot: loaded` with the expected compiled-function count
-  alongside expected guest output and exit code), and
-  `lwpt run wasi-testsuite` (or confirm the merged tree matches the
-  verified PR head verbatim when no concurrent commit landed).
+  stderr reports `aot: loaded` alongside expected guest output and exit
+  code), and `lwpt run wasi-testsuite` (or confirm the merged tree
+  matches the verified PR head verbatim when no concurrent commit
+  landed).
 - **Docs- or CI-only changes**: confirm the merged files and passing
   `ci.yml` on `main`.
 
