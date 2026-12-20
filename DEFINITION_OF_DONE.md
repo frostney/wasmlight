@@ -78,6 +78,64 @@ recorded reason.
   is explicit, not hidden.
 - The PR body reports the validation commands run and their results.
 
+## Live verifier
+
+The live verifier exercises the shipped `wasmlight` and `wasmspec`
+binaries end to end across execution tiers and the WASI Preview 1
+testsuite. It runs before handoff and, for a `merged` delivery, again on
+the merge commit on `main`.
+
+### Before handoff
+
+- **Runtime, tier, CLI, WASI, or compiler changes**:
+  - Build the shipped binaries (`lwpt install --frozen && lwpt build`)
+    and run real WASI modules (such as `tests/fixtures/wasi/hello.wasm`
+    and any module exercising the changed surface) end to end:
+    - Interpreter path: `./build/wasmlight run --no-aot <module.wasm>`
+      and `./build/wasmlight run <module.wasm>`.
+    - AOT path (on 64-bit UNIX hosts with an AOT backend):
+      `./build/wasmlight aot <module.wasm> -o <out.waot>` (confirming
+      stdout reports the expected compiled/total function count),
+      followed by `./build/wasmlight run --aot <out.waot> <module.wasm>`
+      (confirming stderr reports `aot: loaded`, not
+      `aot: fell back to interpreter`, alongside the expected guest
+      output and exit code; also run
+      `./build/wasmlight compile <module.wasm> -o <out-bin>` when native
+      compilation or `wasmlight-shell` changed).
+  - Verify per-tier conformance across every applicable tier with
+    `python3 tools/conformance/check.py --runner ./build/wasmspec --corpus tests/spec/testsuite --tier interp --tier jit --tier aot`
+    (`--tier interp` only on hosts without JIT/AOT backends).
+  - Run the WASI Preview 1 testsuite (`tools/wasi-testsuite/vendor.sh`
+    when the corpus is not yet fetched, then `lwpt run wasi-testsuite`)
+    and confirm no unexpected regressions against
+    `tools/wasi-testsuite/expectations/`.
+  - Confirm `.github/workflows/pr.yml` passes on the final PR head,
+    checking the `wasi-testsuite` job result explicitly (it is currently
+    `continue-on-error: true` in `pr.yml`).
+- **Docs- or CI-only changes** that do not alter `source/`, `tests/`, or
+  `tools/`: confirm `npx markdownlint-cli2 "**/*.md"` and
+  `.github/workflows/pr.yml` pass on the final PR head.
+
+### After merge (`merged` delivery)
+
+- Wait for `.github/workflows/ci.yml` (the 6-target post-merge matrix,
+  running `lwpt build`, `lwpt test`, `wasmlight` smoke/compile/shell
+  checks, and `tools/conformance/check.py` across every supported tier)
+  to pass on the merge commit on `main`.
+- **Runtime, tier, CLI, WASI, or compiler changes**: because `ci.yml`
+  does not run `wasmlight run --aot` or `lwpt run wasi-testsuite`, when
+  concurrent commits landed before merge check out the exact merge
+  commit on `main`, rebuild (`lwpt install --frozen && lwpt build`), and
+  re-run `./build/wasmlight run --no-aot`, `./build/wasmlight aot`
+  (confirming the expected compiled/total function count on stdout) plus
+  `./build/wasmlight run --aot` (on a 64-bit UNIX host, confirming
+  stderr reports `aot: loaded` alongside expected guest output and exit
+  code), and `lwpt run wasi-testsuite` (or confirm the merged tree
+  matches the verified PR head verbatim when no concurrent commit
+  landed).
+- **Docs- or CI-only changes**: confirm the merged files and passing
+  `ci.yml` on `main`.
+
 ## Release readiness
 
 - [ci.yml](.github/workflows/ci.yml) is green on the release commit — the
