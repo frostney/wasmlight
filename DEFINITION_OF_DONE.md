@@ -95,7 +95,10 @@ the merge commit on `main`.
       and `./build/wasmlight run <module.wasm>`.
     - AOT path (on 64-bit UNIX hosts with an AOT backend):
       `./build/wasmlight aot <module.wasm> -o <out.waot>` followed by
-      `./build/wasmlight run --aot <out.waot> <module.wasm>` (and
+      `./build/wasmlight run --aot <out.waot> <module.wasm>`, confirming
+      stderr reports `aot: loaded` with the expected compiled-function
+      count (not `aot: fell back to interpreter`) alongside the expected
+      guest output and exit code (and
       `./build/wasmlight compile <module.wasm> -o <out-bin>` when native
       compilation or `wasmlight-shell` changed).
   - Verify per-tier conformance across every applicable tier with
@@ -123,7 +126,9 @@ the merge commit on `main`.
   concurrent commits landed before merge check out the exact merge
   commit on `main`, rebuild (`lwpt install --frozen && lwpt build`), and
   re-run `./build/wasmlight run --no-aot`, `./build/wasmlight aot` plus
-  `./build/wasmlight run --aot` (on a 64-bit UNIX host), and
+  `./build/wasmlight run --aot` (on a 64-bit UNIX host, confirming
+  stderr reports `aot: loaded` with the expected compiled-function count
+  alongside expected guest output and exit code), and
   `lwpt run wasi-testsuite` (or confirm the merged tree matches the
   verified PR head verbatim when no concurrent commit landed).
 - **Docs- or CI-only changes**: confirm the merged files and passing
