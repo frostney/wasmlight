@@ -1,5 +1,6 @@
 import codecs
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 
 HELPER = Path(__file__).resolve().parents[1] / "scripts/publication_guard.py"
 PRIVATE = "example-private/secret-repo"
@@ -57,6 +59,10 @@ FAKE_GH = textwrap.dedent(f"""\
         host = args[at + 1]
         del args[at:at + 2]
     fail = os.environ.get("FAKE_GH_FAIL", "").split(",")
+    if "blip" in fail:
+        with open(os.environ["FAKE_GH_LOG"]) as log:
+            if sum(1 for _ in log) <= 2:  # The network drops the first two calls.
+                sys.exit(print('Post "https://api.github.com/graphql": net/http: TLS handshake timeout', file=sys.stderr) or 1)
     visibility = {{"example-private/secret-repo": "private", "octocat/hello-world": "public",
                    "example-public/open-repo": "public"}}
     if host != "github.com":
@@ -136,6 +142,8 @@ class PublicationGuardTests(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_GH_LOG": str(self.log)}
         self.guard_env = {key: value for key, value in self.env.items() if key not in {"TEMP", "TMP", "USERPROFILE"}}
         self.guard_env.update({"HOME": HOME, "TMPDIR": TMPDIR, **{name: USER for name in ("LOGNAME", "USER", "LNAME", "USERNAME")}})
+        # A failing fake call answers the same way every time; only the tests of retrying wait for it.
+        self.guard_env["KGR_PUBLICATION_GUARD_RETRY_SECONDS"] = "0"
         self.repo = self.base / "repository"
         self.repo.mkdir()
         self.git("init", "--initial-branch=main")
@@ -531,6 +539,106 @@ class PublicationGuardTests(unittest.TestCase):
         self.assertEqual(self.staged("lines.jsonl"), '{"cwd": "~/w"}\n{"note": "a b", "repo": '
                                                      '"example-org/example-repo-1", "pr": 1}\nnot json ~/z\n')
 
+    def test_a_rewritten_url_leaves_the_string_escapes_that_end_it(self):
+        url = f"https://github.com/{PRIVATE}"
+        self.stage({"fixture.py": (f'A = "closes {url}/issues/8\\n\\n"\n'
+                                   f'B = "see \\"{url}/pull/7\\" and `{url}/blob/main/a.md\\`"\n'
+                                   f"C = '{url}/blob/main/a.md\\t\\r\\n {url}/tree/main\\r\\'{url}\\' c'\n"
+                                   f'D = "{url}/issues/8.\\n"\n'
+                                   f'E = "({url}/tree/main\\n) [{url}/tree/main\\t] {url}/tree/main\\r>"\n'
+                                   f"F = '{url}/tree/main\\n' + `{url}/tree/main\\t` + 'it\\'s {url}/tree/main\\' here'\n"
+                                   f'G = "say \\"{url}/tree/main\\n\\" and {url}/tree/main\\r\\` twice"\n'
+                                   f'H = "https://gist.github.com/{SECRET_GIST}/raw/a.py\\n"\n')})
+        body = self.write("body", f'The fixture is `"closes {url}/issues/8\\n\\n"`.\n')
+        title = self.write("title", f"docs: describe {url}/blob/main/a.md\\n")
+        self.guard("staged")
+        self.guard("pr", "--title-file", str(title), "--body-file", str(body))
+        self.assertEqual(self.staged("fixture.py"), (
+            'A = "closes an issue in a private repository\\n\\n"\n'
+            'B = "see \\"a pull request in a private repository\\" and `a private repository\\`"\n'
+            "C = 'a private repository\\t\\r\\n a private repository\\r\\'a private repository\\' c'\n"
+            'D = "an issue in a private repository.\\n"\n'
+            'E = "(a private repository\\n) [a private repository\\t] a private repository\\r>"\n'
+            "F = 'a private repository\\n' + `a private repository\\t` + 'it\\'s a private repository\\' here'\n"
+            'G = "say \\"a private repository\\n\\" and a private repository\\r\\` twice"\n'
+            'H = "a private gist\\n"\n'))
+        self.assertEqual(body.read_text(), 'The fixture is `"closes an issue in a private repository\\n\\n"`.\n')
+        self.assertEqual(title.read_text(), "docs: describe a private repository\\n")
+        self.stage({"late.py": f'E = "closes {url}/issues/8\\n\\n"\n'})
+        self.git("commit", "-m", "unguarded")
+        self.guard("outgoing", "--base", "HEAD~1")
+        self.assertEqual(self.staged("late.py"), 'E = "closes an issue in a private repository\\n\\n"\n')
+
+    def test_text_after_an_escape_stays_where_the_page_has_no_paths_under_it(self):
+        url = f"https://github.com/{PRIVATE}"
+        self.stage({"fixture.py": (f'A = "closes {url}/issues/8\\nMore text"\n'
+                                   f'B = "{url}/pull/7\\tand {url}/commit/{SHA}\\rnext"\n'
+                                   f'C = "{url}/issues/8\\n{url}/issues/9\\nlast"\n'
+                                   f'D = "https://api.github.com/repos/{PRIVATE}/pulls/7\\nMore"\n'
+                                   f"E = 'https://www.github.com/{PRIVATE}/issues/8\\nMore'\n"
+                                   f'F = `HTTPS://GITHUB.COM/{PRIVATE}/pull/7\\tnext`\n'
+                                   f'G = "http://github.com/{PRIVATE}/commit/{SHA}\\rnext"\n'),
+                    "start.txt": f"{url}/pull/7\\tnext\n"})
+        self.guard("staged")
+        self.assertEqual(self.staged("fixture.py"), (
+            'A = "closes an issue in a private repository\\nMore text"\n'
+            'B = "a pull request in a private repository\\tand a commit in a private repository\\rnext"\n'
+            'C = "an issue in a private repository\\nan issue in a private repository\\nlast"\n'
+            'D = "a pull request in a private repository\\nMore"\n'
+            "E = 'an issue in a private repository\\nMore'\n"
+            'F = `a pull request in a private repository\\tnext`\n'
+            'G = "a commit in a private repository\\rnext"\n'))
+        self.assertEqual(self.staged("start.txt"), "a pull request in a private repository\\tnext\n")
+
+    def test_a_path_that_holds_a_backslash_is_replaced_whole(self):
+        url = f"https://github.com/{PRIVATE}"
+        raw = f"https://raw.githubusercontent.com/{PRIVATE}"
+        gist = f"https://gist.github.com/{SECRET_GIST}"
+        self.stage({"notes.md": (f"Plan: {raw}/main\\roadmap-private.md and {url}/blob/main\\notes\\team.md\n"
+                                 f"History: {url}/commits/{SHA}\\roadmap-private.md, {url}/tree/main\\topics.\n"
+                                 f"Gist: {gist}/raw\\notes.md and <{gist}/raw\\t>\n"
+                                 f"A [label]({url}/blob/main/a.md\\n) link, <{url}/tree/main\\r> too.\n"
+                                 f"Bare: <{url}\\n> and <{url}\\>.\n"
+                                 f"Files: {raw}/issues/8\\notes.md, {gist}/issues/8\\notes.md, "
+                                 f"ssh://git@github.com/{PRIVATE}/issues/8\\notes.md\n"
+                                 f"Port: https://github.com:443/{PRIVATE}/issues/8\\notes.md, "
+                                 f"https://user@github.com/{PRIVATE}/issues/8\\notes.md\n"
+                                 f"Inside: file:///github.com/{PRIVATE}/issues/8\\notes.md, "
+                                 f"abcdefghijklmnopq://github.com/{PRIVATE}/issues/8\\notes.md, "
+                                 f"https://example.com/?u={url}/issues/8\\notes.md\n"
+                                 f"Bare host: github.com/{PRIVATE}/issues/8\\notes.md, www.github.com/{PRIVATE}/pull/7\\notes.md\n"
+                                 f"Joined: x={url}/issues/8\\notes.md ({url}/issues/8\\notes.md [{url}/pull/7\\notes.md /{url}/issues/8\\notes.md\n"
+                                 f"A [Private launch name]({url}/issues/8\\nMore) link.\n"),
+                    "fixture.py": (f'A = "{url}/blob/main/a\\\\n.md {url}/blob/main/a\\_b.md"\n'
+                                   f'B = "{url}/blob/main/a.md\\nMore"\n'
+                                   f'C = "{url}/blob/main/dir\\\\"\n'
+                                   f'D = "{url}/issues/8\\\\nMore"\n')})
+        body = self.write("body", f"See {raw}/main\\roadmap-private.md\n")
+        self.guard("staged")
+        self.guard("pr", "--body-file", str(body))
+        self.assertEqual(self.staged("notes.md"), ("Plan: a private repository and a private repository\n"
+                                                   "History: a commit in a private repository, a private repository.\n"
+                                                   "Gist: a private gist and a private gist\n"
+                                                   "A a private repository link, a private repository too.\n"
+                                                   "Bare: <a private repository\\n> and <a private repository\\>.\n"
+                                                   "Files: an issue in a private repository, a private gist, "
+                                                   "an issue in a private repository\n"
+                                                   "Port: an issue in a private repository, an issue in a private repository\n"
+                                                   "Inside: file:///an issue in a private repository, "
+                                                   "abcdefghijklmnopq://an issue in a private repository, "
+                                                   "https://example.com/?u=an issue in a private repository\n"
+                                                   "Bare host: an issue in a private repository, "
+                                                   "a pull request in a private repository\n"
+                                                   "Joined: x=an issue in a private repository "
+                                                   "(an issue in a private repository "
+                                                   "[a pull request in a private repository /an issue in a private repository\n"
+                                                   "A an issue in a private repository link.\n"))
+        self.assertEqual(self.staged("fixture.py"), ('A = "a private repository a private repository"\n'
+                                                     'B = "a private repository"\n'
+                                                     'C = "a private repository"\n'
+                                                     'D = "an issue in a private repository"\n'))
+        self.assertEqual(body.read_text(), "See a private repository\n")
+
     def test_every_github_reference_spelling_is_recognised(self):
         self.stage({"notes.md": textwrap.dedent(f"""\
             Clone git@github.com:{PRIVATE}.git or ssh://git@github.com/{PRIVATE}.git.
@@ -665,6 +773,93 @@ class PublicationGuardTests(unittest.TestCase):
                 self.assertIn("could not read log file", result.stderr)
                 self.assertEqual(self.git("rev-parse", "HEAD"), head)
                 os.replace(f"{message}.unchecked", message)
+
+    def test_a_network_failure_is_tried_again_before_the_guard_stops(self):
+        title, body = self.write("title", f"fix: port {PRIVATE}\n"), self.write("body", "Body\n")
+        args = ("pr", "--repo", PUBLIC, "--title-file", str(title), "--body-file", str(body))
+        result = self.run_guard(*args, env={"FAKE_GH_FAIL": "blip", "KGR_PUBLICATION_GUARD_RETRY_SECONDS": "30"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("trying again"), 2)
+        self.assertEqual(title.read_text(), "fix: port a private repository\n")
+        # Within no time to try again, the same drop stops the guard.
+        self.log.unlink()
+        title.write_text(f"fix: port {PRIVATE}\n")
+        result = self.run_guard(*args, env={"FAKE_GH_FAIL": "blip"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("TLS handshake timeout", result.stderr)
+
+    def test_only_failures_on_the_way_to_github_count_as_network_failures(self):
+        def failed(stderr):
+            return subprocess.CompletedProcess(["gh"], 1, b"", stderr.encode())
+        for stderr in ('Post "https://api.github.com/graphql": net/http: TLS handshake timeout',
+                       'Post "https://api.github.com/graphql": dial tcp 140.82.121.6:443: connect: network is unreachable',
+                       f"fatal: unable to access 'https://github.com/{PUBLIC}.git/': Could not resolve host: github.com",
+                       f'Get "https://api.github.com/repos/{PUBLIC}": unexpected EOF',
+                       'Post "https://api.github.com/graphql": EOF',
+                       "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com",
+                       "gh: Bad Gateway (HTTP 502)", "gh: HTTP 408"):
+            with self.subTest(stderr=stderr):
+                self.assertTrue(publication_guard.network_failure(failed(stderr)))
+        for stderr in ("gh: Not Found (HTTP 404)", "gh: Resource not accessible by integration (HTTP 403)",
+                       "gh: API rate limit exceeded for user ID 1. (HTTP 403)", "gh: Not Found (HTTP 404)\nunexpected EOF",
+                       f"gh: Could not resolve to a Repository with the name '{PUBLIC}'"):
+            with self.subTest(stderr=stderr):
+                self.assertFalse(publication_guard.network_failure(failed(stderr)))
+
+    def test_a_rerun_takes_back_the_files_a_failed_run_withheld_and_checks_them(self):
+        title, body = self.write("title", f"fix: port {PRIVATE}\n"), self.write("body", "Body\n")
+        args = ("pr", "--repo", PUBLIC, "--title-file", str(title), "--body-file", str(body))
+        for attempt in (1, 2):  # A rerun that fails again withholds them again.
+            result = self.run_guard(*args, env={"FAKE_GH_FAIL": "rest,graphql"})
+            self.assertEqual(result.returncode, 2, attempt)
+            self.assertFalse(title.exists() or body.exists())
+            self.assertEqual(Path(f"{title}.unchecked").read_text(), f"fix: port {PRIVATE}\n")
+        self.assertFalse(Path(f"{title}.unchecked.2").exists())
+        marker = self.base / "published"
+        publish = ["--", sys.executable, "-c", f"open({str(marker)!r}, 'w').write(open({str(title)!r}).read())"]
+        result = self.run_guard(*args, *publish)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"took {title} back from {title}.unchecked", result.stderr)
+        self.assertEqual(marker.read_text(), "fix: port a private repository\n")
+        self.assertEqual(body.read_text(), "Body\n")
+        self.assertFalse(Path(f"{title}.unchecked").exists() or Path(f"{body}.unchecked").exists())
+
+    def test_a_rerun_takes_back_the_newest_withheld_copy_and_never_another_input(self):
+        # The move dates a copy, not its number: withhold() takes the first free name.
+        message = self.write("message", "fix: newest\n")
+        Path(f"{message}.unchecked.3").write_text("fix: oldest\n")
+        time.sleep(0.05)
+        Path(f"{message}.unchecked.2").write_text("fix: older\n")
+        time.sleep(0.05)
+        message.rename(f"{message}.unchecked")
+        self.guard("staged", "--message-file", str(message))
+        self.assertEqual(message.read_text(), "fix: newest\n")
+        self.assertEqual(Path(f"{message}.unchecked.2").read_text(), "fix: older\n")
+        # A withheld copy that is itself an input of this run stays that input.
+        title = self.write("body.unchecked", "Title\n")
+        body = self.base / "body"
+        result = self.run_guard("pr", "--repo", PUBLIC, "--title-file", str(title), "--body-file", str(body))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("as UTF-8 text", result.stderr)
+        self.assertNotIn("took", result.stderr)
+
+    def test_a_copy_withheld_over_an_hour_ago_is_not_taken_back(self):
+        # It is likely another publication's that reused the file name.
+        message = self.write("message", "fix: last week\n")
+        message.rename(f"{message}.unchecked")
+        copy, recent = publication_guard.withheld_copy(str(message), set(), now=time.time() + 2 * 3600)
+        self.assertEqual((copy, recent), (f"{message}.unchecked", False))
+        stderr = io.StringIO()
+        with mock.patch.object(publication_guard, "WITHHELD_SECONDS", -1), mock.patch("sys.stderr", stderr):
+            publication_guard.recover(["staged", "--message-file", str(message)])
+        self.assertFalse(message.exists())
+        self.assertIn("withheld over an hour ago, so it is not taken back", stderr.getvalue())
+
+    def test_help_takes_nothing_back(self):
+        message = self.write("message", f"fix: port {PRIVATE}\n")
+        message.rename(f"{message}.unchecked")
+        self.assertEqual(self.run_guard("staged", "--message-file", str(message), "--help").returncode, 0)
+        self.assertFalse(message.exists())
 
     def test_a_command_after_the_separator_runs_only_after_a_clean_check(self):
         self.stage({"notes.md": f"Ported from {PRIVATE}.\n"})
@@ -914,6 +1109,12 @@ class PublicationGuardTests(unittest.TestCase):
         self.assertEqual(list(publication_guard.REFERENCE.finditer("+" * 40000)), [])
         self.assertLess(time.monotonic() - started, 5)
 
+    def test_a_long_run_of_escapes_after_a_url_is_scanned_in_linear_time(self):
+        text = f"https://github.com/{PRIVATE}/blob/main/a" + "\\n" * 40000 + "x"
+        started = time.monotonic()
+        self.assertEqual([match.end() for match in publication_guard.REFERENCE.finditer(text)], [len(text)])
+        self.assertLess(time.monotonic() - started, 5)
+
     def test_only_lines_the_branch_adds_are_rewritten(self):
         notes = f"Clone https://github.com/{GONE} first.\nNotes in /Users/{USER}/notes.txt\n"
         body = f'    "upstream" : "{GONE}",\n    "log" : "/Users/{USER}/a",\n    "pr" : 12\n}}\n'
@@ -929,6 +1130,48 @@ class PublicationGuardTests(unittest.TestCase):
         self.stage({"notes.md": fixed + f"Also /Users/{USER}/new.txt\n"})
         self.guard("staged")
         self.assertEqual(self.staged("notes.md"), fixed + "Also ~/new.txt\n")
+
+
+class MissingGhTests(unittest.TestCase):
+    """While `brew upgrade` relinks gh, gh is missing from PATH for a few seconds."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.bin = Path(directory.name)
+        path = mock.patch.dict(os.environ, {"PATH": str(self.bin)})
+        path.start()
+        self.addCleanup(path.stop)
+
+    def link_gh(self, _seconds):
+        gh = self.bin / "gh"
+        gh.write_text("#!/bin/sh\necho '{\"ok\": true}'\n")
+        gh.chmod(0o755)
+
+    def test_gh_relinked_during_the_call_is_used(self):
+        with mock.patch.object(publication_guard.time, "sleep", side_effect=self.link_gh) as sleep:
+            self.assertEqual(publication_guard.gh_api("rate_limit").stdout.strip(), b'{"ok": true}')
+        sleep.assert_called_once_with(publication_guard.MISSING_POLL)
+
+    def test_absent_gh_fails_after_the_grace(self):
+        with mock.patch.multiple(publication_guard, MISSING_GRACE=0.3, MISSING_POLL=0.05):
+            started = time.monotonic()
+            with self.assertRaisesRegex(publication_guard.GuardError, r"gh is not installed or not on PATH: still missing after 0.3s"):
+                publication_guard.gh_api("rate_limit")
+        self.assertTrue(0.3 <= time.monotonic() - started < 5)
+
+    def test_a_missing_publish_command_is_named(self):
+        with mock.patch.multiple(publication_guard, MISSING_GRACE=0.3, MISSING_POLL=0.05), \
+                mock.patch.object(publication_guard.sys, "stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(publication_guard.publish_status(["gh", "pr", "create"]), 127)
+        self.assertIn("cannot run gh: not installed or not on PATH: still missing after 0.3s", stderr.getvalue())
+
+    def test_missing_working_directory_fails_at_once(self):
+        self.link_gh(0)
+        with mock.patch.object(publication_guard.time, "sleep", side_effect=AssertionError("no wait expected")):
+            with self.assertRaisesRegex(publication_guard.GuardError, "gh could not run"):
+                publication_guard.run(["gh"], cwd=self.bin / "gone")
+
 
 if __name__ == "__main__":
     unittest.main()
