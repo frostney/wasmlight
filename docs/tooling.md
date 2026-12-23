@@ -5,7 +5,7 @@
 - FPC **3.2.2** (Delphi mode) is the pinned compiler; the
   [lwpt](https://github.com/frostney/lwpt) **0.8.0 release binary** is the
   single toolchain entry point for install / build / test / format.
-- Lefthook runs `lwpt format` and `lwpt agents` pre-commit; markdownlint and
+- Lefthook runs `lwpt format` pre-commit; markdownlint and
   the PR workflow are the blocking gates.
 - CI: `pr.yml` is the pre-merge gate, `ci.yml` (push to main) adds the
   full platform matrix.
@@ -17,9 +17,9 @@
 | Tool | Version / source | Role |
 | --- | --- | --- |
 | FPC | 3.2.2 (brew / apt / choco) | compiler, Delphi mode via `source/units/Shared.inc` |
-| lwpt | 0.8.0 (`brew install frostney/tap/lwpt`, or the checksum-verified release tarball). Local and CI versions are pinned to 0.8.0. | build, test, format, agents, health, duplication, outdated/update |
+| lwpt | 0.8.0 (`brew install frostney/tap/lwpt`, or the checksum-verified release tarball). Local and CI versions are pinned to 0.8.0. | build, test, format, health, duplication, outdated/update |
 | InstantFPC | ships with FPC | runs `scripts/stamp-version.pas` as a build hook, and the release pack/verify scripts |
-| Lefthook | ≥ 1.5 | pre-commit formatter + agent-reference hooks (`lefthook install`) |
+| Lefthook | ≥ 1.5 | pre-commit formatter hook (`lefthook install`) |
 | markdownlint-cli2 | latest | blocking docs gate |
 | git-cliff | latest | changelog generation from Conventional Commits |
 | wabt | 1.0.41 (`brew install wabt`) | assembles the `tests/fixtures/` corpus from `.wat`; **regeneration only** — the `.wasm` files are committed |
@@ -33,8 +33,6 @@ lwpt install           # resolve deps, regenerate lwpt.cfg + lwpt.lock
 lwpt install --frozen  # CI mode: verify lockfile + committed modules, refuse network
 lwpt format            # rewrite Pascal sources in place
 lwpt format --check    # CI / hook form: exit non-zero on drift
-lwpt agents             # refresh the machine-owned AGENTS.md command block
-lwpt agents --check     # CI form: exit non-zero when the block is stale
 lwpt health            # complexity ratchet ([health] in lwpt.toml)
 lwpt duplication       # clone ratchet ([duplication] in lwpt.toml)
 lwpt outdated          # git-host deps vs advertised tags (exit 1 if behind)
@@ -75,7 +73,7 @@ Never hand-edit any of these; change the input and re-run the owner.
 ## CI
 
 - **`.github/workflows/pr.yml`** — every PR: `install --frozen` →
-  `format --check` + `agents --check` → `build` → `test` on Linux, macOS,
+  `format --check` → `build` → `test` on Linux, macOS,
   and Windows runners, plus Unix pack/verify of a fixture host archive,
   blocking markdownlint, and runtime-comparison jobs.
   The comparison builds base and PR release binaries, measures both on one
