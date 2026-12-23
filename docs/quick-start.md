@@ -35,7 +35,7 @@ Then set up the project:
 ```bash
 git clone https://github.com/frostney/wasmlight.git && cd wasmlight
 lwpt install        # resolve deps from the lwpt release tag, write lwpt.cfg
-lefthook install    # pre-commit formatter + agent-reference hooks
+lefthook install    # pre-commit formatter hook
 ```
 
 The `testing` and `cli` dependencies resolve from the `frostney/lwpt`

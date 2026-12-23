@@ -190,10 +190,6 @@ jobs:
         if: matrix.format-check == true
         run: lwpt format --check
 
-      - name: lwpt agents --check (generated command reference)
-        if: matrix.format-check == true
-        run: lwpt agents --check
-
       - name: lwpt build (compile every [build] entry)
         run: lwpt build
 

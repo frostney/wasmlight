@@ -165,10 +165,6 @@ jobs:
         if: matrix.format-check == true
         run: lwpt format --check
 
-      - name: lwpt agents --check (one runner)
-        if: matrix.format-check == true
-        run: lwpt agents --check
-
       - name: lwpt build (all programs)
         run: lwpt build
 
